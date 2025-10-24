@@ -1,0 +1,228 @@
+version: '3.8'
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.1
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+volumes:
+  kafka-data:
+#####levantar zookeeper y kafka##########
+
+# producer.py
+import json
+import time
+import pandas as pd
+from kafka import KafkaProducer
+
+KAFKA_BOOTSTRAP = 'localhost:29092'
+TOPIC = 'student_stress'
+CSV_PATH = 'data/student_stress_factors.csv'
+
+def df_to_dicts(csv_path):
+    df = pd.read_csv(csv_path)
+    # opcional: renombrar/limpiar columnas aquí
+    return df.to_dict(orient='records')
+
+def main():
+    producer = KafkaProducer(
+        bootstrap_servers=KAFKA_BOOTSTRAP,
+        value_serializer=lambda v: json.dumps(v).encode('utf-8'),
+        linger_ms=10
+    )
+
+    records = df_to_dicts(CSV_PATH)
+    print(f"Enviando {len(records)} registros a Kafka topic '{TOPIC}'")
+    for i, rec in enumerate(records):
+        producer.send(TOPIC, rec)
+        if i % 50 == 0:
+            producer.flush()
+        # pause pequeño para simular streaming
+        time.sleep(0.05)
+
+    producer.flush()
+    print("Envio completado.")
+    producer.close()
+
+if __name__ == "__main__":
+    main()
+
+
+
+####### producer.py #############
+
+
+# consumer.py
+import json
+from kafka import KafkaConsumer
+
+KAFKA_BOOTSTRAP = 'localhost:29092'
+TOPIC = 'student_stress'
+GROUP_ID = 'consumer-demo-group'
+
+def main():
+    consumer = KafkaConsumer(
+        TOPIC,
+        bootstrap_servers=KAFKA_BOOTSTRAP,
+        auto_offset_reset='earliest',
+        enable_auto_commit=True,
+        group_id=GROUP_ID,
+        value_deserializer=lambda v: json.loads(v.decode('utf-8'))
+    )
+
+    print("Consumiendo mensajes. Ctrl+C para salir.")
+    try:
+        for msg in consumer:
+            print(f"Offset: {msg.offset} | Value: {msg.value}")
+    except KeyboardInterrupt:
+        print("Detenido por usuario.")
+    finally:
+        consumer.close()
+
+if __name__ == "__main__":
+    main()
+
+###consumer.py##########
+
+
+# spark_streaming.py
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, expr
+from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
+
+KAFKA_BOOTSTRAP = "localhost:29092"
+TOPIC = "student_stress"
+OUTPUT_PATH = "output/avg_by_factor"
+CHECKPOINT = "checkpoints/spark_streaming_ckpt"
+
+def create_spark():
+    spark = SparkSession.builder \
+        .appName("StudentStressStreaming") \
+        .master("local[*]") \
+        .getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
+
+def main():
+    spark = create_spark()
+
+    # Define esquema; ajusta campos según tu CSV
+    schema = StructType([
+        StructField("student_id", StringType(), True),
+        StructField("age", IntegerType(), True),
+        StructField("gender", StringType(), True),
+        StructField("study_hours", DoubleType(), True),
+        StructField("sleep_hours", DoubleType(), True),
+        StructField("stress_score", DoubleType(), True),
+        StructField("factor", StringType(), True)  # ejemplo: categoría / factor
+    ])
+
+    df_raw = spark.readStream.format("kafka") \
+        .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP) \
+        .option("subscribe", TOPIC) \
+        .option("startingOffsets", "earliest") \
+        .load()
+
+    df_values = df_raw.selectExpr("CAST(value AS STRING) as json_str")
+
+    df_parsed = df_values.select(from_json(col("json_str"), schema).alias("data")).select("data.*")
+
+    # ejemplo de agregación: promedio stress_score por factor
+    agg = df_parsed.groupBy("factor").avg("stress_score").withColumnRenamed("avg(stress_score)", "avg_stress")
+
+    # escribir a parquet (append) - Spark escribirá particiones en OUTPUT_PATH
+    query = agg.writeStream \
+        .outputMode("complete") \
+        .format("parquet") \
+        .option("path", OUTPUT_PATH) \
+        .option("checkpointLocation", CHECKPOINT) \
+        .trigger(processingTime='10 seconds') \
+        .start()
+
+    # además mostrar por consola (útil para debugging)
+    console_query = agg.writeStream \
+        .outputMode("complete") \
+        .format("console") \
+        .option("truncate", False) \
+        .start()
+
+    query.awaitTermination()
+    console_query.awaitTermination()
+
+if __name__ == "__main__":
+    main()
+
+##### spark_streaming #############
+
+
+# app.py
+import streamlit as st
+import pandas as pd
+import glob
+import os
+
+OUTPUT_PATH = "output/avg_by_factor"
+
+st.title("Visualización Stream - Student Stress (Resultados Spark)")
+
+def load_latest_parquet(path):
+    if not os.path.exists(path):
+        return pd.DataFrame()
+    # leer todos los parquet recientes
+    files = glob.glob(os.path.join(path, "*.parquet"))
+    if not files:
+        return pd.DataFrame()
+    # pandas puede leer carpeta con read_parquet if pyarrow installed
+    try:
+        df = pd.read_parquet(path)
+    except Exception:
+        # fallback a leer archivos individualmente
+        dfs = [pd.read_parquet(f) for f in files]
+        df = pd.concat(dfs, ignore_index=True)
+    return df
+
+st.sidebar.header("Controles")
+if st.sidebar.button("Recargar datos"):
+    st.experimental_rerun()
+
+df = load_latest_parquet(OUTPUT_PATH)
+if df.empty:
+    st.info("Todavía no hay datos en output/. Asegúrate de que Spark está ejecutando spark_streaming.py y que Kafka tiene mensajes.")
+else:
+    st.subheader("Promedio de stress por factor")
+    st.dataframe(df)
+
+    if 'avg_stress' in df.columns:
+        st.line_chart(df.set_index('factor')['avg_stress'])
+
+    st.markdown("Última actualización de archivos:")
+    st.write(sorted(glob.glob(os.path.join(OUTPUT_PATH, "*.parquet")), reverse=True)[:10])
+
+
+###### streamlit ########
+
+pandas
+kafka-python
+streamlit
+pyarrow
+ #dependencias###
